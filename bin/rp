@@ -1,0 +1,39 @@
+#!/usr/bin/env bash
+# Talk to the RunPod network volume over its S3-compatible API.
+#
+#   rp ls vol:
+#   rp cp ./model.safetensors vol:models/
+#   rp sync ./datasets vol:datasets/
+#   rp rm vol:scratch/ --recursive
+#
+# `vol:` expands to s3://$RUNPOD_VOLUME/. Everything after that is plain
+# `aws s3`, so any flag the AWS CLI takes works here too.
+#
+# The secret is read from `pass` on every invocation and never written to disk.
+# Do not add an ~/.aws/credentials file for this: a plaintext key on a shared
+# host is exactly what the password store exists to avoid.
+set -euo pipefail
+
+DC="${RUNPOD_DC:-EU-RO-1}"
+VOL="${RUNPOD_VOLUME:-xj99gspflk}"
+# The S3 Access Key ID is the RunPod user id, not a secret.
+USER_ID="${RUNPOD_USER_ID:-user_33f96TehUlBOWWFUNoRErNC7Pwu}"
+
+ROOT="$(cd "$(dirname "${BASH_SOURCE[0]}")/.." && pwd)"
+AWS="$ROOT/.venv/bin/aws"
+[ -x "$AWS" ] || { echo "aws cli missing; run ./setup.sh" >&2; exit 1; }
+
+# rclone does NOT work against this endpoint. See README: every provider and
+# signing flag returns SignatureDoesNotMatch while the AWS SDK signer succeeds.
+export AWS_ACCESS_KEY_ID="$USER_ID"
+AWS_SECRET_ACCESS_KEY="$(pass runpod/s3-key | head -1)"
+export AWS_SECRET_ACCESS_KEY
+export AWS_DEFAULT_REGION="$DC"
+
+# Endpoint host is the datacenter id lowercased; the region stays uppercase.
+ENDPOINT="https://s3api-$(printf '%s' "$DC" | tr '[:upper:]' '[:lower:]').runpod.io"
+
+args=()
+for a in "$@"; do args+=("${a/#vol:/s3://$VOL/}"); done
+
+exec "$AWS" s3 "${args[@]}" --endpoint-url "$ENDPOINT"

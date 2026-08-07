@@ -1,0 +1,58 @@
+#!/usr/bin/env bash
+# Control-plane operations on RunPod network volumes, via the REST API.
+#
+#   rp-admin list                 # volumes and their sizes
+#   rp-admin show                 # this project's volume
+#   rp-admin cost                 # what the current allocation costs per month
+#   rp-admin grow <GB>            # increase size (NEVER shrinks; see README)
+#   rp-admin balance              # account credit and current burn rate
+#
+# Uses the account API key from `pass runpod/api-key`, which can create and
+# delete pods as well as volumes. Treat it as the account's root credential.
+set -euo pipefail
+
+VOL="${RUNPOD_VOLUME:-xj99gspflk}"
+API=https://rest.runpod.io/v1
+KEY="$(pass runpod/api-key | head -1)"
+
+api() { curl -sS -m 40 -H "Authorization: Bearer $KEY" "$@"; }
+
+case "${1:-list}" in
+  list)
+    api "$API/networkvolumes" | python3 -m json.tool
+    ;;
+  show)
+    api "$API/networkvolumes/$VOL" | python3 -m json.tool
+    ;;
+  cost)
+    api "$API/networkvolumes/$VOL" | python3 -c '
+import json, sys
+v = json.load(sys.stdin)
+gb = v["size"]
+# Published standard-tier rates: $0.07/GB/mo up to 1TB, $0.05/GB/mo beyond.
+first, beyond = min(gb, 1024), max(0, gb - 1024)
+m = first * 0.07 + beyond * 0.05
+print("{} ({}) in {}: {} GB".format(v["name"], v["id"], v["dataCenterId"], gb))
+print("  ${:,.2f}/month  (${:,.2f}/year)".format(m, m * 12))
+print("  billed while the volume exists, whether or not a pod is attached")
+'
+    ;;
+  grow)
+    [ $# -eq 2 ] || { echo "usage: rp-admin grow <GB>" >&2; exit 1; }
+    cur="$(api "$API/networkvolumes/$VOL" | python3 -c 'import json,sys; print(json.load(sys.stdin)["size"])')"
+    [ "$2" -gt "$cur" ] || { echo "refusing: $2 GB is not larger than the current $cur GB. RunPod cannot shrink a volume." >&2; exit 1; }
+    api -X PATCH -H 'Content-Type: application/json' -d "{\"size\":$2}" "$API/networkvolumes/$VOL" | python3 -m json.tool
+    ;;
+  balance)
+    curl -sS -m 40 -H "Content-Type: application/json" -H "Authorization: Bearer $KEY" \
+      -d '{"query":"query { myself { clientBalance currentSpendPerHr } }"}' \
+      https://api.runpod.io/graphql | python3 -c '
+import json, sys
+m = json.load(sys.stdin)["data"]["myself"]
+print("credit: ${:,.2f}   burn: ${:,.4f}/hr".format(m["clientBalance"], m["currentSpendPerHr"]))
+'
+    ;;
+  *)
+    sed -n '2,12p' "$0" >&2; exit 1
+    ;;
+esac
